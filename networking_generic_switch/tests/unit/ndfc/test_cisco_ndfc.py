@@ -210,7 +210,7 @@ class TestCiscoNDFC(unittest.TestCase):
         """
         mock_serial.return_value = 'ABC1234567'
 
-        self.switch.add_network(100, 'net-uuid-1234')
+        self.switch.add_network(100, 'net-uuid-1234', physnet_vlans=None)
 
         # Should make exactly 1 API call: network creation only.
         # No networkAttachments and no deploy - those belong to
@@ -241,7 +241,7 @@ class TestCiscoNDFC(unittest.TestCase):
         """Test VLAN network deletion using modern NDFC API."""
         mock_serial.return_value = 'ABC1234567'
 
-        self.switch.del_network(100, 'net-uuid-1234')
+        self.switch.del_network(100, 'net-uuid-1234', physnet_vlans=None)
 
         # Should make 2 API calls: detach, then delete network object
         self.assertEqual(mock_request.call_count, 2)
@@ -291,7 +291,7 @@ class TestCiscoNDFC(unittest.TestCase):
         mock_request.side_effect = side_effect
 
         switch = make_switch(ngs_trunk_ports='Eth1/49,Eth1/50')
-        switch.add_network(100, 'net-uuid-1234')
+        switch.add_network(100, 'net-uuid-1234', physnet_vlans=None)
 
         # Should make 7 API calls: POST networks, then per trunk port:
         # GET interface (Eth1/49), PUT interface (Eth1/49),
@@ -356,7 +356,7 @@ class TestCiscoNDFC(unittest.TestCase):
         mock_request.side_effect = side_effect
 
         switch = make_switch(ngs_trunk_ports='Eth1/49,Eth1/50')
-        switch.del_network(100, 'net-uuid-1234')
+        switch.del_network(100, 'net-uuid-1234', physnet_vlans=None)
 
         # Per trunk port: GET + PUT + POST interface/deploy
         # Plus: POST networkAttachments (detach) + DELETE network
@@ -1396,3 +1396,168 @@ class TestCiscoNDFCRequest(unittest.TestCase):
         with self.assertRaises(exc.GenericSwitchNDFCConfigError) as cm:
             self.switch._ndfc_request('GET', 'x')
         self.assertIn('thing broke', str(cm.exception))
+
+
+class TestCiscoNDFCMulticast(unittest.TestCase):
+    """Test BUM replication support in NDFC driver."""
+
+    BASE_CFG = {
+        'device_type': 'cisco_ndfc',
+        'host': 'ndfc.example.com',
+        'username': 'admin',
+        'password': 'password',
+        'ip': '192.168.1.100',
+        'ndfc_fabric_name': 'test-fabric',
+        'ngs_network_name_format': '{segmentation_id}',
+    }
+
+    def _make_switch(self, extra=None):
+        cfg = dict(self.BASE_CFG)
+        if extra:
+            cfg.update(extra)
+        return cisco.CiscoNDFC(cfg, 'test-switch')
+
+    def test_default_bum_replication_mode(self):
+        """Test default BUM mode is ingress-replication."""
+        switch = self._make_switch()
+        self.assertEqual(
+            switch.bum_replication_mode, 'ingress-replication')
+        self.assertIsNone(switch.mcast_group_base)
+        self.assertEqual(switch.mcast_group_map, {})
+
+    def test_multicast_mode_init(self):
+        """Test initialization with multicast BUM replication."""
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+            'ngs_mcast_group_base': '239.1.1.0',
+        })
+        self.assertEqual(switch.bum_replication_mode, 'multicast')
+        self.assertEqual(switch.mcast_group_base, '239.1.1.0')
+
+    def test_multicast_mode_with_explicit_map(self):
+        """Test initialization with explicit mcast group map."""
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+            'ngs_mcast_group_map': '10100:239.1.1.100,10200:239.1.1.200',
+        })
+        self.assertEqual(
+            switch.mcast_group_map,
+            {10100: '239.1.1.100', 10200: '239.1.1.200'})
+
+    def test_get_multicast_group_from_base(self):
+        """Test multicast group derivation from base address."""
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+            'ngs_mcast_group_base': '239.1.1.0',
+        })
+        # VNI 10100 % 256 = 116 -> 239.1.1.116
+        group = switch._get_multicast_group(10100)
+        self.assertEqual(group, '239.1.1.116')
+
+    def test_get_multicast_group_from_map(self):
+        """Test multicast group lookup from explicit mapping."""
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+            'ngs_mcast_group_map': '5000:239.1.1.50',
+        })
+        group = switch._get_multicast_group(5000)
+        self.assertEqual(group, '239.1.1.50')
+
+    def test_get_multicast_group_none_when_unconfigured(self):
+        """Test _get_multicast_group returns None with no config."""
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+        })
+        group = switch._get_multicast_group(5000)
+        self.assertIsNone(group)
+
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_ndfc_request', autospec=True)
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_get_switch_serial', autospec=True)
+    def test_plug_switch_ingress_replication(
+            self, mock_serial, mock_request):
+        """Test default ingress-replication puts correct NX-OS config."""
+        mock_serial.return_value = 'ABC1234567'
+        switch = self._make_switch()
+        switch.plug_switch_to_network(vni=5000, segmentation_id=100)
+
+        # 3 calls: POST networks, POST policies, POST config-deploy
+        self.assertEqual(mock_request.call_count, 3)
+
+        # l3Data must NOT contain multicast fields
+        networks_call = mock_request.call_args_list[0]
+        l3_data = networks_call[1]['json']['networks'][0]['l3Data']
+        self.assertNotIn('enableIR', l3_data)
+        self.assertNotIn('mcastGroup', l3_data)
+
+        # switch_freeform CONF must use ingress-replication
+        policy_call = mock_request.call_args_list[1]
+        conf = policy_call[1]['json']['nvPairs']['CONF']
+        self.assertIn('vn-segment 5000', conf)
+        self.assertIn('ingress-replication protocol bgp', conf)
+        self.assertIn('suppress-arp', conf)
+        self.assertNotIn('mcast-group', conf)
+
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_ndfc_request', autospec=True)
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_get_switch_serial', autospec=True)
+    def test_plug_switch_multicast_with_group(
+            self, mock_serial, mock_request):
+        """Test multicast mode puts mcast-group in NX-OS config."""
+        mock_serial.return_value = 'ABC1234567'
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+            'ngs_mcast_group_base': '239.1.1.0',
+        })
+        switch.plug_switch_to_network(vni=10100, segmentation_id=100)
+
+        # switch_freeform CONF must use mcast-group, not ingress-replication
+        policy_call = mock_request.call_args_list[1]
+        conf = policy_call[1]['json']['nvPairs']['CONF']
+        self.assertIn('vn-segment 10100', conf)
+        # VNI 10100 % 256 = 116 -> 239.1.1.116
+        self.assertIn('mcast-group 239.1.1.116', conf)
+        self.assertNotIn('ingress-replication', conf)
+        self.assertNotIn('suppress-arp', conf)
+
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_ndfc_request', autospec=True)
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_get_switch_serial', autospec=True)
+    def test_plug_switch_multicast_explicit_map(
+            self, mock_serial, mock_request):
+        """Test multicast mode with explicit VNI-to-group mapping."""
+        mock_serial.return_value = 'ABC1234567'
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+            'ngs_mcast_group_map': '5000:239.1.1.50',
+        })
+        switch.plug_switch_to_network(vni=5000, segmentation_id=100)
+
+        policy_call = mock_request.call_args_list[1]
+        conf = policy_call[1]['json']['nvPairs']['CONF']
+        self.assertIn('mcast-group 239.1.1.50', conf)
+        self.assertNotIn('ingress-replication', conf)
+        self.assertNotIn('suppress-arp', conf)
+
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_ndfc_request', autospec=True)
+    @mock.patch.object(
+        cisco.CiscoNDFC, '_get_switch_serial', autospec=True)
+    def test_plug_switch_multicast_no_group_falls_back(
+            self, mock_serial, mock_request):
+        """Test multicast mode with no group config falls back to ingress."""
+        mock_serial.return_value = 'ABC1234567'
+        switch = self._make_switch({
+            'ngs_bum_replication_mode': 'multicast',
+        })
+        switch.plug_switch_to_network(vni=5000, segmentation_id=100)
+
+        # No group configured — falls back to ingress-replication
+        policy_call = mock_request.call_args_list[1]
+        conf = policy_call[1]['json']['nvPairs']['CONF']
+        self.assertIn('ingress-replication protocol bgp', conf)
+        self.assertIn('suppress-arp', conf)
+        self.assertNotIn('mcast-group', conf)
